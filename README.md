@@ -52,7 +52,7 @@ tap RESET, release BOOT, then flash.
 ## First start
 
 1. With no Wi-Fi configured, the gateway opens an access point named
-   `CAN-Filter-XXXX` (password `vtron123`). Join it and open <http://192.168.4.1>.
+   `CAN-Filter-XXXX` (password `admin`). Join it and open <http://192.168.4.1>.
 2. Under **Settings → Wi-Fi**, enter your network and click **Save and
    reboot**. The gateway reboots, joins that network and closes its access
    point, so move your PC or phone to the same network and find the gateway's
@@ -62,7 +62,7 @@ tap RESET, release BOOT, then flash.
    While the network has been unreachable for 20 s (wrong password, router
    still starting after a power cut), the access point is open as well, and it
    closes again once the gateway is connected.
-3. Under **Settings → Access point password**, replace the default `vtron123`.
+3. Under **Settings → Access point password**, replace the default `admin`.
 4. Under **Settings → Admin password**, set a password. Without one, anyone
    who can reach the page can change settings. With one, the page is
    read-only until you log in.
@@ -187,7 +187,7 @@ to get that far, the next reset boots the previous image again.
   are still forwarded, just not listed.
 - **Access point.** The fallback access point `CAN-Filter-XXXX` (the last
   four hex digits of the board's MAC address) opens by itself whenever the
-  configured network is unreachable. Its WPA2 password is `vtron123` until
+  configured network is unreachable. Its WPA2 password is `admin` until
   you change it under **Settings → Access point password** or with `appass`;
   a factory reset restores it. The name prefix and the default password are
   `AP_SSID_PREFIX` and `AP_PASS_DEFAULT` in `src/config.h`.
@@ -201,7 +201,7 @@ to get that far, the next reset boots the previous image again.
 
 The gateway is meant for a closed machine network. Before installing one:
 
-- Change the access point password from the default `vtron123`.
+- Change the access point password from the default `admin`.
 - Set an admin password. Without one, anyone who reaches the page can change
   the blocklist.
 
