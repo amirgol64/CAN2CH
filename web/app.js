@@ -18,7 +18,8 @@
     dbc: { 1: null, 2: null },
     canWrite: true,
     paused: false,
-    txTimer: null
+    txTimer: null,
+    dirsKey: ''         // forwarding state the rows were last drawn for
   };
 
   /* ---------------- small helpers ---------------- */
@@ -175,10 +176,24 @@
     return ' (' + num(Math.round(d * 1000 / dt)) + '/s)';
   }
 
+  /* Whether frames received on `bus` are forwarded to the other bus. */
+  function dirOn(bus) {
+    var s = state.live;
+    if (!s) return true;
+    if (!s.gw.on) return false;
+    return bus === 1 || !s.b1.lo;
+  }
+  /* Whether the timed unblock window is open (the blocklist is suspended). */
+  function unlockOpen() {
+    var s = state.live;
+    return !!(s && s.ul && s.ul.rem > 0);
+  }
+
   function applyLive(s) {
     var now = performance.now();
     var p = state.prevLive, dt = now - state.prevLiveAt;
-    var pb1 = p ? p.b1 : {}, pb2 = p ? p.b2 : {}, pg = p ? p.gw : {};
+    var pb1 = p ? p.b1 : {}, pb2 = p ? p.b2 : {};
+    var pd = [p ? p.gw.d12 : {}, p ? p.gw.d21 : {}];
     state.live = s;
 
     var c1 = $('#card-b1'), c2 = $('#card-b2'), cg = $('#card-gw');
@@ -187,13 +202,14 @@
     st1.className = pillClass(s.b1.st);
     st2.textContent = s.b2.st;
     st2.className = pillClass(s.b2.st);
-    stg.textContent = s.gw.on ? 'forwarding' : 'stopped';
-    stg.className = s.gw.on ? 'pill ok' : 'pill bad';
+    stg.textContent = s.gw.on ? (s.b1.lo ? 'one way' : 'both ways') : 'stopped';
+    stg.className = s.gw.on ? (s.b1.lo ? 'pill warn' : 'pill ok') : 'pill bad';
 
     setField(c1, 'br', s.b1.br + ' kbit/s');
     setField(c1, 'load', (s.b1.load / 10).toFixed(1) + ' %');
     setField(c1, 'rx', num(s.b1.rx) + perSec(s.b1.rx, pb1.rx, dt));
-    setField(c1, 'tx', num(s.b1.tx));
+    setField(c1, 'tx', num(s.b1.tx) + perSec(s.b1.tx, pb1.tx, dt));
+    setField(c1, 'fail', num(s.b1.fail));
     setField(c1, 'err', num(s.b1.err) + ' (TEC ' + s.b1.tec + ', REC ' + s.b1.rec + ')');
     setField(c1, 'miss', num(s.b1.miss) + ' (queue peak ' + s.b1.qpk + '/' + s.b1.qsz + ')');
     var bar1 = $('[data-f="loadbar"]', c1);
@@ -210,22 +226,36 @@
     bar2.style.width = (s.b2.load / 10) + '%';
     bar2.className = s.b2.load > 800 ? 'high' : '';
 
-    setField(cg, 'fwd', num(s.gw.fwd) + perSec(s.gw.fwd, pg.fwd, dt));
-    setField(cg, 'blk', num(s.gw.blk) + perSec(s.gw.blk, pg.blk, dt));
-    setField(cg, 'drop', num(s.gw.drop));
-    setField(cg, 'q', s.gw.q + ' / ' + s.gw.qsz + ' (peak ' + s.gw.qpk + ')');
+    ['12', '21'].forEach(function (k, i) {
+      var d = s.gw['d' + k], pv = pd[i] || {};
+      var on = dirOn(i + 1);
+      var pill = $('[data-f="st' + k + '"]', cg);
+      var txt = on ? 'forwarding' : (s.gw.on ? 'off (listen-only)' : 'off');
+      if (pill.textContent !== txt) pill.textContent = txt;
+      pill.className = on ? 'pill ok' : (s.gw.on ? 'pill warn' : 'pill bad');
+      setField(cg, 'fwd' + k, num(d.fwd) + perSec(d.fwd, pv.fwd, dt));
+      setField(cg, 'blk' + k, num(d.blk) + perSec(d.blk, pv.blk, dt));
+      setField(cg, 'drop' + k, num(d.drop));
+      setField(cg, 'ulk' + k, num(d.ulk || 0) + perSec(d.ulk || 0, pv.ulk, dt));
+      setField(cg, 'q' + k, d.q + ' / ' + d.qsz + ' (peak ' + d.qpk + ')');
+      var qbar = $('[data-f="qbar' + k + '"]', cg);
+      qbar.style.width = (d.q * 100 / d.qsz) + '%';
+      qbar.className = d.q > d.qsz / 2 ? 'high' : '';
+    });
     setField(cg, 'nfilt', state.filters.size + ' IDs');
     setField(cg, 'up', uptime(s.up));
-    var qbar = $('[data-f="qbar"]', cg);
-    qbar.style.width = (s.gw.q * 100 / s.gw.qsz) + '%';
-    qbar.className = s.gw.q > s.gw.qsz / 2 ? 'high' : '';
 
     var sw = $('#fwd-switch');
-    if (sw.checked !== s.gw.on) { sw.checked = s.gw.on; renderAllRows(); }
+    renderUnlock(s.ul);
+    var dirs = s.gw.on + '/' + s.b1.lo + '/' + unlockOpen();
+    if (sw.checked !== s.gw.on) sw.checked = s.gw.on;
+    if (state.dirsKey !== dirs) { state.dirsKey = dirs; renderAllRows(); }
 
     var warn = [];
     if (s.b2.st === 'absent') warn.push('The CAN2 controller (XL2515) is not responding.');
-    if (!s.gw.on) warn.push('Forwarding is switched off.');
+    if (!s.gw.on) warn.push('Forwarding is switched off in both directions.');
+    else if (s.b1.lo) warn.push('CAN1 is listen-only: frames received on CAN2 are not forwarded to CAN1.');
+    if (unlockOpen()) warn.push('Timed unblock is open: the blocklist is suspended for ' + (s.ul.rem / 1000).toFixed(1) + ' s more.');
     if (s.b1.untracked || s.b2.untracked) warn.push('More than 1024 different IDs on a bus: the extra ones are forwarded but not listed.');
     $('#banner').hidden = warn.length === 0;
     $('#banner').textContent = warn.join(' ');
@@ -237,6 +267,76 @@
     state.prevLive = s;
     state.prevLiveAt = now;
   }
+
+  /* ---------------- timed unblock ---------------- */
+
+  function renderUnlock(ul) {
+    if (!ul) return;
+    var text, cls;
+    if (!ul.on) { text = 'off'; cls = 'pill'; }
+    else if (ul.rem > 0) { text = 'open ' + (ul.rem / 1000).toFixed(1) + ' s'; cls = 'pill warn'; }
+    else if (ul.pr) { text = 'used, ID present'; cls = 'pill'; }
+    else { text = 'armed'; cls = 'pill ok'; }
+    [$('#ul-pill'), $('[data-f="ul"]', $('#card-gw'))].forEach(function (p) {
+      if (p.textContent !== text) p.textContent = text;
+      p.className = cls;
+      p.title = 'Trigger ' + hexId(ul.id, ul.ext) + ' on CAN' + ul.bus + ', ' + num(ul.ms) + ' ms, re-arm after ' +
+        num(ul.gap) + ' ms silent';
+    });
+    var en = $('#ul-en');
+    if (!en.dataset.busy && en.checked !== ul.on) en.checked = ul.on;
+    var trig = hexId(ul.id, ul.ext) + ' on CAN' + ul.bus;
+    var info = (ul.on ? 'When ' : 'When enabled: when ') + trig + ' appears, the blocklist is suspended for ' +
+      num(ul.ms) + ' ms, once. Opened ' + num(ul.n) + ' time' + (ul.n === 1 ? '' : 's') + ' since start.';
+    var state = 'Trigger ' + (ul.pr ? 'present' : 'not seen in the last ' + num(ul.gap) + ' ms') + '. ';
+    if (ul.rem > 0) state = 'Open: the blocklist is suspended for ' + (ul.rem / 1000).toFixed(1) + ' s more. ';
+    else if (ul.on && ul.pr) state = 'Trigger still arriving: the blocklist applies until it has been silent for ' + num(ul.gap) + ' ms. ';
+    setText($('#ul-info'), state + info);
+
+    /* Fill the form from the device, except while someone is editing it. */
+    var form = $('#ul-form');
+    if (!form.dataset.dirty) {
+      $('#ul-bus').value = String(ul.bus);
+      $('#ul-id').value = ul.id.toString(16).toUpperCase();
+      $('#ul-ext').value = ul.ext ? '1' : '0';
+      $('#ul-ms').value = ul.ms;
+      $('#ul-gap').value = ul.gap;
+    }
+  }
+  function setText(e, text) { if (e.textContent !== text) e.textContent = text; }
+
+  $('#ul-form').oninput = function () { this.dataset.dirty = '1'; };
+  $('#ul-form').onsubmit = function (ev) {
+    ev.preventDefault();
+    var id = parseHexId($('#ul-id').value);
+    var ext = $('#ul-ext').value === '1';
+    var ms = Number($('#ul-ms').value);
+    if (id === null || (!ext && id > 0x7FF)) {
+      toast(ext ? 'Enter a trigger ID in hex, up to 1FFFFFFF' : 'Enter a trigger ID in hex up to 7FF, or choose Extended', true);
+      return;
+    }
+    if (!Number.isInteger(ms) || ms < 1 || ms > 600000) {
+      toast('The delay must be a whole number of ms, from 1 to 600000', true);
+      return;
+    }
+    var gap = Number($('#ul-gap').value);
+    if (!Number.isInteger(gap) || gap < 10 || gap > 600000) {
+      toast('The re-arm time must be a whole number of ms, from 10 to 600000', true);
+      return;
+    }
+    run(api('PUT', '/api/unlock', { bus: Number($('#ul-bus').value), id: id, ext: ext, delay_ms: ms, rearm_ms: gap }),
+        'Trigger ' + hexId(id, ext) + ' saved').then(function () {
+      delete $('#ul-form').dataset.dirty;
+      loadStatus();
+    });
+  };
+  $('#ul-en').onchange = function () {
+    var en = this, on = en.checked;
+    en.dataset.busy = '1';
+    run(api('PUT', '/api/unlock', { enabled: on }), on ? 'Timed unblock enabled' : 'Timed unblock disabled')
+      .catch(function () { en.checked = !on; })
+      .then(function () { delete en.dataset.busy; });
+  };
 
   $('#fwd-switch').onchange = function () {
     var on = this.checked;
@@ -281,14 +381,12 @@
     var r = { bus: bus, id: id, ext: ext, count: 0, dlc: 0, rtr: 0, data: '', rate: null, at: 0, open: false, sigTr: null };
     var tr = el('tr', 'frame');
     var tdBlock = el('td');
-    if (bus === 1) {
-      r.cb = el('input');
-      r.cb.type = 'checkbox';
-      r.cb.title = 'Block this ID';
-      r.cb.onclick = function (ev) { ev.stopPropagation(); };
-      r.cb.onchange = function () { toggleFilter(id, !!ext, r.cb.checked); };
-      tdBlock.appendChild(r.cb);
-    }
+    r.cb = el('input');
+    r.cb.type = 'checkbox';
+    r.cb.title = 'Block this ID (in both directions)';
+    r.cb.onclick = function (ev) { ev.stopPropagation(); };
+    r.cb.onchange = function () { toggleFilter(id, !!ext, r.cb.checked); };
+    tdBlock.appendChild(r.cb);
     tr.appendChild(tdBlock);
     tr.appendChild(el('td', '', 'CAN' + bus));
     tr.appendChild(el('td', 'id', hexId(id, ext)));
@@ -366,17 +464,17 @@
     r.tdRate.textContent = stale ? '0 /s' : (r.rate === null ? '' : (r.rate >= 10 ? r.rate.toFixed(0) : r.rate.toFixed(1)) + ' /s');
     r.tr.classList.toggle('stale', stale);
 
-    if (r.bus === 1) {
-      var blocked = state.filters.has(fkey(r.id, r.ext));
-      var on = !state.live || state.live.gw.on;
-      r.cb.checked = blocked;
-      r.cb.disabled = !state.canWrite;
-      r.pill.textContent = blocked ? 'blocked' : (on ? 'forwarded' : 'not forwarded');
-      r.pill.className = blocked ? 'pill bad' : (on ? 'pill ok' : 'pill warn');
-    } else {
-      r.pill.textContent = 'monitor only';
-      r.pill.className = 'pill';
-    }
+    var blocked = state.filters.has(fkey(r.id, r.ext));
+    var on = dirOn(r.bus);
+    var to = r.bus === 1 ? 'CAN2' : 'CAN1';
+    r.cb.checked = blocked;
+    r.cb.disabled = !state.canWrite;
+    var passing = blocked && on && unlockOpen();
+    r.pill.textContent = passing ? 'to ' + to + ' (timed)' : (blocked ? 'blocked' : (on ? 'to ' + to : 'not forwarded'));
+    r.pill.title = passing ? 'In the blocklist, but forwarded to ' + to + ' while the timed unblock window is open' :
+      blocked ? 'Not forwarded to ' + to + ': this ID is in the blocklist' :
+      (on ? 'Forwarded to ' + to : 'Forwarding to ' + to + ' is off');
+    r.pill.className = passing ? 'pill warn' : (blocked ? 'pill bad' : (on ? 'pill ok' : 'pill warn'));
 
     if (r.open) {
       if (!r.sigTr) {
@@ -452,8 +550,7 @@
       var tr = el('tr');
       tr.appendChild(el('td', 'id', hexId(f.id, f.ext)));
       tr.appendChild(el('td', '', f.ext ? 'Extended' : 'Standard'));
-      var msg = Dbc.lookup(state.dbc[1], f.id, f.ext);
-      tr.appendChild(el('td', '', msg ? msg.name : ''));
+      tr.appendChild(el('td', '', dbcName(f.id, f.ext)));
       var td = tr.appendChild(el('td'));
       var btn = td.appendChild(el('button', 'ghost w', 'Remove'));
       btn.disabled = !state.canWrite;
@@ -480,24 +577,40 @@
     run(api('DELETE', '/api/filters', { all: true }), 'Blocklist cleared').then(loadFilters);
   };
 
+  /* Message name from the CAN1 DBC, else the CAN2 DBC. */
+  function dbcName(id, ext) {
+    var names = [];
+    [1, 2].forEach(function (bus) {
+      var msg = Dbc.lookup(state.dbc[bus], id, ext);
+      if (msg && names.indexOf(msg.name) < 0) names.push(msg.name);
+    });
+    return names.join(' / ');
+  }
+
   function renderDbcSearch() {
     var list = $('#flt-dbc-results');
     var q = $('#flt-dbc-search').value.trim().toLowerCase();
+    var any = state.dbc[1] || state.dbc[2];
     list.textContent = '';
-    $('#flt-dbc-search').disabled = !state.dbc[1];
-    $('#flt-dbc-search').placeholder = state.dbc[1] ? 'Search CAN1 DBC by message name' : 'Upload a CAN1 DBC to search by message name';
-    if (!q || !state.dbc[1]) return;
-    var shown = 0;
-    state.dbc[1].messages.forEach(function (msg) {
-      if (shown >= 12 || msg.name.toLowerCase().indexOf(q) < 0) return;
-      shown++;
-      var li = el('li');
-      li.appendChild(el('span', '', msg.name + '  ' + hexId(msg.id, msg.ext)));
-      var blocked = state.filters.has(fkey(msg.id, msg.ext));
-      var btn = li.appendChild(el('button', blocked ? 'ghost w' : 'primary w', blocked ? 'Unblock' : 'Block'));
-      btn.disabled = !state.canWrite;
-      btn.onclick = function () { toggleFilter(msg.id, msg.ext, !blocked); };
-      list.appendChild(li);
+    $('#flt-dbc-search').disabled = !any;
+    $('#flt-dbc-search').placeholder = any ? 'Search the CAN1 and CAN2 DBC files by message name' : 'Upload a DBC file to search by message name';
+    if (!q || !any) return;
+    var shown = 0, seen = new Set();
+    [1, 2].forEach(function (bus) {
+      if (!state.dbc[bus]) return;
+      state.dbc[bus].messages.forEach(function (msg) {
+        var key = fkey(msg.id, msg.ext);
+        if (shown >= 12 || seen.has(key) || msg.name.toLowerCase().indexOf(q) < 0) return;
+        seen.add(key);
+        shown++;
+        var li = el('li');
+        li.appendChild(el('span', '', msg.name + '  ' + hexId(msg.id, msg.ext) + '  (CAN' + bus + ' DBC)'));
+        var blocked = state.filters.has(key);
+        var btn = li.appendChild(el('button', blocked ? 'ghost w' : 'primary w', blocked ? 'Unblock' : 'Block'));
+        btn.disabled = !state.canWrite;
+        btn.onclick = function () { toggleFilter(msg.id, msg.ext, !blocked); };
+        list.appendChild(li);
+      });
     });
     if (!shown) list.appendChild(el('li', 'muted', 'No message name contains "' + q + '".'));
   }

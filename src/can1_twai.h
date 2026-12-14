@@ -43,6 +43,10 @@ void can1_poll_alerts(void);
 void can1_sample_queue(void);
 void can1_reset_peak(void);
 
-/* Any task. */
+/* Any task. Waits up to 10 ms for room in the driver's transmit queue. */
 esp_err_t can1_transmit(const can_frame_t *f);
+/* Any task. Waits up to `wait` for room in the driver's transmit queue. */
+esp_err_t can1_transmit_wait(const can_frame_t *f, TickType_t wait);
+/* Any task. Discard frames waiting to be sent; returns how many there were. */
+unsigned can1_clear_tx_queue(void);
 void can1_get_status(can1_status_t *st);

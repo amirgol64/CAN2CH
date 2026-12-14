@@ -58,6 +58,63 @@ static bool parse_on_off(const char *arg, bool *on)
     return false;
 }
 
+static void print_unlock(void)
+{
+    char id[24];
+    if (g_cfg.unlock_ext) {
+        snprintf(id, sizeof(id), "0x%08lX ext", (unsigned long)g_cfg.unlock_id);
+    } else {
+        snprintf(id, sizeof(id), "0x%03lX std", (unsigned long)g_cfg.unlock_id);
+    }
+    uint32_t rem = gateway_unlock_remaining_ms();
+    printf("Unblock %s: trigger %s on CAN%u (%s), %lu ms, re-arm after %lu ms silent; %s; "
+           "opened %u times; passed %u / %u\n",
+           g_cfg.unlock_enabled ? "on" : "off", id, (unsigned)g_cfg.unlock_bus,
+           gateway_unlock_present() ? "present" : "absent", (unsigned long)g_cfg.unlock_ms,
+           (unsigned long)g_cfg.unlock_gap_ms, rem ? "OPEN, blocklist suspended" : "blocklist applies",
+           (unsigned)atomic_load(&g_counters.unlock_triggers),
+           (unsigned)atomic_load(&g_counters.dir[GW_DIR_1TO2].unlocked),
+           (unsigned)atomic_load(&g_counters.dir[GW_DIR_2TO1].unlocked));
+    if (rem) {
+        printf("        window closes in %lu ms\n", (unsigned long)rem);
+    }
+}
+
+static int cmd_unlock(int argc, char **argv)
+{
+    config_t next = g_cfg;
+    bool ok = true;
+
+    if (argc == 1) {
+        print_unlock();
+        return 0;
+    }
+    if (argc == 2) {
+        ok = parse_on_off(argv[1], &next.unlock_enabled);
+    } else if (argc == 3 && (!strcmp(argv[1], "delay") || !strcmp(argv[1], "rearm"))) {
+        char *end;
+        unsigned long v = strtoul(argv[2], &end, 10);
+        ok = *argv[2] && !*end && v <= UNLOCK_MS_MAX; /* gateway_set_unlock checks the rest */
+        *(argv[1][0] == 'd' ? &next.unlock_ms : &next.unlock_gap_ms) = (uint32_t)v;
+    } else if (argc == 3) {
+        int bus = atoi(argv[1]);
+        ok = (bus == 1 || bus == 2) && parse_id_arg(argv[2], &next.unlock_id, &next.unlock_ext);
+        next.unlock_bus = (uint8_t)bus;
+    } else {
+        ok = false;
+    }
+    if (!ok || !gateway_set_unlock(&next)) {
+        printf("usage: unlock                      show the timed unblock settings\n"
+               "       unlock on|off               enable or disable it\n"
+               "       unlock <1|2> <hex id>[x]    trigger ID and the bus it arrives on\n"
+               "       unlock delay <ms>           how long the blocklist is suspended (1-600000)\n"
+               "       unlock rearm <ms>           silence that makes the trigger count as gone (10-600000)\n");
+        return 1;
+    }
+    print_unlock();
+    return 0;
+}
+
 static int cmd_status(int argc, char **argv)
 {
     wifi_info_t wi;
@@ -82,24 +139,33 @@ static int cmd_status(int argc, char **argv)
     } else {
         printf("Wi-Fi   %s \"%s\" ip %s\n", wi.connected ? "connected to" : "connecting to", wi.ssid, wi.ip);
     }
-    printf("CAN1    %u kbit/s%s, %s, load %u.%u%%, rx %u, tx %u, TEC %u REC %u, bus errors %u, missed %u, bus-off %u\n",
+    printf("CAN1    %u kbit/s%s, %s, load %u.%u%%, rx %u, tx %u, tx failed %u, TEC %u REC %u, bus errors %u, missed %u, bus-off %u\n",
            g_cfg.bitrate1, g_cfg.listen_only1 ? " listen-only" : "", c1.state,
            web_bus_load(0) / 10, web_bus_load(0) % 10,
            (unsigned)atomic_load(&g->can1_rx), (unsigned)atomic_load(&g->can1_tx),
-           (unsigned)c1.tec, (unsigned)c1.rec, (unsigned)c1.bus_errors, (unsigned)c1.rx_missed,
+           (unsigned)atomic_load(&g->can1_tx_fail), (unsigned)c1.tec, (unsigned)c1.rec, (unsigned)c1.bus_errors, (unsigned)c1.rx_missed,
            (unsigned)c1.busoff_count);
     printf("CAN2    %u kbit/s, %u MHz crystal, %s, load %u.%u%%, tx %u, tx failed %u, rx %u, TEC %u REC %u, rx overflow %u, bus-off %u\n",
            g_cfg.bitrate2, c2.xtal_mhz, c2.state, web_bus_load(1) / 10, web_bus_load(1) % 10,
            (unsigned)atomic_load(&g->can2_tx), (unsigned)atomic_load(&g->can2_tx_fail),
            (unsigned)atomic_load(&g->can2_rx), c2.tec, c2.rec,
            (unsigned)atomic_load(&g->can2_rx_ovf), (unsigned)atomic_load(&g->can2_busoff));
-    printf("Gateway forwarding %s, forwarded %u, blocked %u, dropped %u, queued %u, blocklist %u IDs\n",
-           g_cfg.forwarding ? "on" : "off", (unsigned)atomic_load(&g->forwarded),
-           (unsigned)atomic_load(&g->blocked), (unsigned)atomic_load(&g->dropped),
-           gateway_queue_depth(), (unsigned)filter_count());
-    printf("Queues  peak fill: CAN1 receive %u/%u, CAN2 send %u/%u (\"clear\" resets)\n",
+    printf("Gateway forwarding %s, blocklist %u IDs (applies to both directions)\n",
+           g_cfg.forwarding ? "on" : "off", (unsigned)filter_count());
+    static const char *const dir_name[2] = {"CAN1->CAN2", "CAN2->CAN1"};
+    for (int d = 0; d < 2; d++) {
+        const gateway_dir_counters_t *c = &g->dir[d];
+        printf("  %s forwarded %u, blocked %u, not forwarded %u, dropped %u, queued %u%s\n", dir_name[d],
+               (unsigned)atomic_load(&c->forwarded), (unsigned)atomic_load(&c->blocked),
+               (unsigned)atomic_load(&c->not_forwarded), (unsigned)atomic_load(&c->dropped),
+               gateway_queue_depth(d),
+               d == GW_DIR_2TO1 && !gateway_dir_2to1_possible() ? " (off: CAN1 is listen-only)" : "");
+    }
+    print_unlock();
+    printf("Queues  peak fill: CAN1 receive %u/%u, CAN1->CAN2 %u/%u, CAN2->CAN1 %u/%u (\"clear\" resets)\n",
            (unsigned)c1.rx_queue_peak, (unsigned)CAN1_RX_QUEUE_LEN,
-           gateway_queue_peak(), gateway_queue_size());
+           gateway_queue_peak(GW_DIR_1TO2), gateway_queue_size(),
+           gateway_queue_peak(GW_DIR_2TO1), gateway_queue_size());
     printf("Admin password %s\n", config_admin_enabled() ? "set" : "not set");
     return 0;
 }
@@ -159,7 +225,7 @@ static int cmd_listen(int argc, char **argv)
 {
     bool on;
     if (argc != 2 || !parse_on_off(argv[1], &on)) {
-        printf("usage: listen on|off   (CAN1 listen-only mode)\n");
+        printf("usage: listen on|off   (CAN1 listen-only mode; stops CAN2->CAN1 forwarding)\n");
         return 1;
     }
     gateway_set_bus1(g_cfg.bitrate1, on);
@@ -316,7 +382,8 @@ void cli_start(void)
         {.command = "bitrate", .help = "Set a bus bitrate: bitrate <1|2> <kbps>", .func = cmd_bitrate},
         {.command = "listen", .help = "CAN1 listen-only mode: listen on|off", .func = cmd_listen},
         {.command = "xtal", .help = "XL2515 crystal: xtal <0|8|12|16|20> (0 = detect)", .func = cmd_xtal},
-        {.command = "fwd", .help = "Forwarding master switch: fwd on|off", .func = cmd_fwd},
+        {.command = "unlock", .help = "Timed unblock on a trigger ID: unlock [on|off | <1|2> <hex id>[x] | delay <ms>]", .func = cmd_unlock},
+        {.command = "fwd", .help = "Forwarding master switch, both directions: fwd on|off", .func = cmd_fwd},
         {.command = "wifi", .help = "Set Wi-Fi credentials and reboot: wifi <ssid> [password]", .func = cmd_wifi},
         {.command = "appass", .help = "Set the access point password and reboot: appass <8-63 chars>", .func = cmd_appass},
         {.command = "password", .help = "Set or remove the web admin password: password <new>|off", .func = cmd_password},

@@ -87,6 +87,7 @@ main { padding: 16px; max-width: 1280px; margin: 0 auto; }
   background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px;
 }
 .panel.narrow { max-width: 460px; }
+.tab > .panel + .panel { margin-top: 12px; }
 .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; align-items: start; }
 dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; }
 dt { color: var(--muted); }
@@ -94,6 +95,16 @@ dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
 .meter { height: 4px; background: var(--line); border-radius: 2px; margin: 0 0 10px; overflow: hidden; }
 .meter i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .25s; }
 .meter i.high { background: var(--bad); }
+
+/* Gateway card: one column per forwarding direction. */
+table.dirs { margin: 0 0 8px; font-variant-numeric: tabular-nums; }
+table.dirs th, table.dirs td { padding: 2px 4px; border: 0; font-size: 13px; }
+table.dirs thead th { text-transform: none; letter-spacing: 0; color: var(--text); text-align: right; }
+table.dirs tbody th { text-transform: none; letter-spacing: 0; font-weight: 400; font-size: 14px; }
+table.dirs td { text-align: right; }
+table.dirs tbody tr:hover { background: none; }
+table.dirs tr.bars td { padding-top: 4px; }
+table.dirs .meter { margin: 0; }
 
 .pill {
   display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600;
@@ -111,6 +122,9 @@ dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
   display: inline-flex; align-items: center; gap: 6px; color: var(--text); cursor: pointer;
 }
 .form .row { margin: 4px 0 0; }
+label.inline { display: inline-flex; align-items: center; gap: 6px; }
+input.num-in { width: 7.5em; }
+h2 .pill { vertical-align: middle; margin-left: 6px; }
 
 input, select, button, .button {
   font: inherit; color: var(--text);

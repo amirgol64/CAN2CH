@@ -13,6 +13,7 @@
 #include "mdns.h"
 
 #include "config.h"
+#include "dns_server.h"
 
 /*
  * With saved credentials the gateway is a station and never gives up on the
@@ -185,6 +186,12 @@ void wifi_start(void)
         mdns_instance_name_set("ESP32-S3 CAN gateway");
         mdns_service_add(NULL, "_http", "_tcp", 80, NULL, 0);
     }
+    /*
+     * mDNS answers cangw.local on both the network and the access point. The
+     * access point's DHCP server also names 192.168.4.1 as the DNS server, so
+     * answer there too, for clients that never ask over mDNS.
+     */
+    dns_server_start(s_ap_netif, s_sta_netif, MDNS_HOSTNAME);
 }
 
 void wifi_get_info(wifi_info_t *info)

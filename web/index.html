@@ -20,7 +20,7 @@
     <button data-tab="settings">Settings</button>
   </nav>
   <div class="head-right">
-    <label class="switch" title="Master switch: forward CAN1 frames to CAN2">
+    <label class="switch" title="Master switch: forward frames between CAN1 and CAN2, in both directions">
       <input type="checkbox" id="fwd-switch" class="w">
       <span>Forwarding</span>
     </label>
@@ -36,31 +36,44 @@
   <section id="tab-monitor" class="tab active">
     <div class="cards">
       <div class="card" id="card-b1">
-        <h3>CAN1 <small>input</small> <span class="pill" data-f="st">-</span></h3>
+        <h3>CAN1 <span class="pill" data-f="st">-</span></h3>
         <div class="meter"><i data-f="loadbar"></i></div>
         <dl>
           <dt>Bitrate</dt><dd data-f="br">-</dd>
           <dt>Load</dt><dd data-f="load">-</dd>
           <dt>RX</dt><dd data-f="rx">-</dd>
           <dt>TX</dt><dd data-f="tx">-</dd>
+          <dt>TX failed</dt><dd data-f="fail">-</dd>
           <dt>Errors</dt><dd data-f="err">-</dd>
           <dt>Missed</dt><dd data-f="miss">-</dd>
         </dl>
       </div>
       <div class="card" id="card-gw">
         <h3>Gateway <span class="pill" data-f="st">-</span></h3>
-        <div class="meter"><i data-f="qbar"></i></div>
+        <table class="dirs">
+          <thead>
+            <tr><th></th><th>CAN1 &rarr; CAN2</th><th>CAN2 &rarr; CAN1</th></tr>
+          </thead>
+          <tbody>
+            <tr><th>State</th><td><span class="pill" data-f="st12">-</span></td><td><span class="pill" data-f="st21">-</span></td></tr>
+            <tr><th>Forwarded</th><td data-f="fwd12">-</td><td data-f="fwd21">-</td></tr>
+            <tr><th>Blocked</th><td data-f="blk12">-</td><td data-f="blk21">-</td></tr>
+            <tr><th title="Blocklisted frames forwarded while the timed unblock window was open">Unblocked</th><td data-f="ulk12">-</td><td data-f="ulk21">-</td></tr>
+            <tr><th>Dropped</th><td data-f="drop12">-</td><td data-f="drop21">-</td></tr>
+            <tr><th>Queue</th><td data-f="q12">-</td><td data-f="q21">-</td></tr>
+            <tr class="bars"><th></th>
+              <td><div class="meter"><i data-f="qbar12"></i></div></td>
+              <td><div class="meter"><i data-f="qbar21"></i></div></td></tr>
+          </tbody>
+        </table>
         <dl>
-          <dt>Forwarded</dt><dd data-f="fwd">-</dd>
-          <dt>Blocked</dt><dd data-f="blk">-</dd>
-          <dt>Dropped</dt><dd data-f="drop">-</dd>
-          <dt>Queue</dt><dd data-f="q">-</dd>
           <dt>Blocklist</dt><dd data-f="nfilt">-</dd>
+          <dt>Timed unblock</dt><dd><span class="pill" data-f="ul">-</span></dd>
           <dt>Uptime</dt><dd data-f="up">-</dd>
         </dl>
       </div>
       <div class="card" id="card-b2">
-        <h3>CAN2 <small>output</small> <span class="pill" data-f="st">-</span></h3>
+        <h3>CAN2 <span class="pill" data-f="st">-</span></h3>
         <div class="meter"><i data-f="loadbar"></i></div>
         <dl>
           <dt>Bitrate</dt><dd data-f="br">-</dd>
@@ -75,9 +88,9 @@
 
     <div class="toolbar">
       <select id="mon-bus" title="Which bus to show">
-        <option value="1">CAN1 (input)</option>
-        <option value="2">CAN2 (received)</option>
         <option value="0">Both buses</option>
+        <option value="1">CAN1</option>
+        <option value="2">CAN2</option>
       </select>
       <input id="mon-search" type="search" placeholder="Search ID or name">
       <label class="check"><input type="checkbox" id="mon-pause"> Pause</label>
@@ -105,7 +118,7 @@
   <section id="tab-filters" class="tab">
     <div class="panel">
       <h2>Blocked IDs</h2>
-      <p class="muted">Every frame received on CAN1 is forwarded to CAN2, except the IDs listed here. Changes apply at once and are saved automatically.</p>
+      <p class="muted">Frames are forwarded in both directions: everything received on CAN1 is sent on CAN2, and everything received on CAN2 is sent on CAN1, except the IDs listed here. A blocked ID is stopped in both directions. Changes apply at once and are saved automatically.</p>
       <form id="flt-add" class="row">
         <input id="flt-id" placeholder="ID in hex, e.g. 182" autocomplete="off" spellcheck="false" class="w mono">
         <select id="flt-ext" class="w">
@@ -115,15 +128,36 @@
         <button class="primary w">Block</button>
       </form>
       <div class="row">
-        <input id="flt-dbc-search" type="search" placeholder="Search CAN1 DBC by message name">
+        <input id="flt-dbc-search" type="search" placeholder="Search the DBC files by message name">
       </div>
       <ul id="flt-dbc-results" class="results"></ul>
       <table id="flt-table">
         <thead><tr><th>ID</th><th>Type</th><th>Name</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
-      <p id="flt-empty" class="empty">Nothing is blocked: every frame is forwarded.</p>
+      <p id="flt-empty" class="empty">Nothing is blocked: every frame is forwarded in both directions.</p>
       <div class="row end"><button id="flt-clear" class="danger w">Remove all</button></div>
+    </div>
+
+    <div class="panel">
+      <h2>Timed unblock <span id="ul-pill" class="pill">-</span></h2>
+      <p class="muted">When the trigger ID appears on the chosen bus, the blocklist is suspended in both directions for the delay below, once, and every ID is forwarded. The blocklist then applies again, even if the trigger keeps arriving. The trigger counts as gone once it has been silent for the re-arm time; its next appearance opens the window again. Set the re-arm time well above the trigger's send interval. The frame that opens the window is forwarded. The Forwarding switch and CAN1 listen-only still apply.</p>
+      <label class="check"><input type="checkbox" id="ul-en" class="w"> Enabled</label>
+      <form id="ul-form" class="row">
+        <select id="ul-bus" class="w" title="Bus the trigger is received on">
+          <option value="2">Trigger on CAN2</option>
+          <option value="1">Trigger on CAN1</option>
+        </select>
+        <input id="ul-id" placeholder="Trigger ID in hex" autocomplete="off" spellcheck="false" class="w mono">
+        <select id="ul-ext" class="w">
+          <option value="0">Standard (11-bit)</option>
+          <option value="1">Extended (29-bit)</option>
+        </select>
+        <label class="inline">Delay <input id="ul-ms" type="number" min="1" max="600000" step="1" class="w num-in"> ms</label>
+        <label class="inline" title="The trigger counts as gone after this long without a frame">Re-arm after <input id="ul-gap" type="number" min="10" max="600000" step="1" class="w num-in"> ms silent</label>
+        <button class="primary w">Save</button>
+      </form>
+      <p id="ul-info" class="muted"></p>
     </div>
   </section>
 
@@ -149,7 +183,7 @@
         </div>
       </div>
     </div>
-    <p class="muted pad">DBC files are stored on the gateway and decoded in your browser. They add message names and signal values to the monitor (click a row to see its signals).</p>
+    <p class="muted pad">DBC files are stored on the gateway and decoded in your browser. They add message names and signal values to the monitor (click a row to see its signals), and let you find IDs to block by name.</p>
   </section>
 
   <!-- ================= Send ================= -->
@@ -158,7 +192,7 @@
       <h2>Send a test frame</h2>
       <form id="tx-form" class="form">
         <label>Bus
-          <select id="tx-bus" class="w"><option value="2">CAN2 (output)</option><option value="1">CAN1 (input)</option></select>
+          <select id="tx-bus" class="w"><option value="2">CAN2</option><option value="1">CAN1</option></select>
         </label>
         <label>ID (hex)
           <input id="tx-id" value="123" class="w mono" autocomplete="off" spellcheck="false">
@@ -189,7 +223,7 @@
         <h2>CAN buses</h2>
         <form id="bus-form" class="form">
           <label>CAN1 bitrate <select id="set-br1" class="w"></select></label>
-          <label class="check"><input type="checkbox" id="set-lo1" class="w"> CAN1 listen-only (never acknowledge or transmit)</label>
+          <label class="check"><input type="checkbox" id="set-lo1" class="w"> CAN1 listen-only (never acknowledge or transmit; stops forwarding from CAN2 to CAN1)</label>
           <label>CAN2 bitrate <select id="set-br2" class="w"></select></label>
           <label>CAN2 controller crystal
             <select id="set-xtal" class="w">

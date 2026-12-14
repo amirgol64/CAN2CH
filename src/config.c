@@ -70,6 +70,12 @@ static void save(void)
     if (err == ESP_OK) err = nvs_set_str(h, "salt", copy.admin_salt);
     if (err == ESP_OK) err = nvs_set_str(h, "hash", copy.admin_hash);
     if (err == ESP_OK) err = nvs_set_str(h, "appass", copy.ap_pass);
+    if (err == ESP_OK) err = nvs_set_u8(h, "ulen", copy.unlock_enabled);
+    if (err == ESP_OK) err = nvs_set_u8(h, "ulbus", copy.unlock_bus);
+    if (err == ESP_OK) err = nvs_set_u32(h, "ulid", copy.unlock_id);
+    if (err == ESP_OK) err = nvs_set_u8(h, "ulext", copy.unlock_ext);
+    if (err == ESP_OK) err = nvs_set_u32(h, "ulms", copy.unlock_ms);
+    if (err == ESP_OK) err = nvs_set_u32(h, "ulgap", copy.unlock_gap_ms);
     if (err == ESP_OK) err = nvs_set_blob(h, "fstd", std_bits, sizeof(std_bits));
     if (err == ESP_OK) err = nvs_set_u16(h, "fextn", ext_count);
     if (err == ESP_OK) {
@@ -143,6 +149,12 @@ static bool load(bool *migrated)
         get_str(h, "salt", tmp.admin_salt, sizeof(tmp.admin_salt));
         get_str(h, "hash", tmp.admin_hash, sizeof(tmp.admin_hash));
         get_str(h, "appass", tmp.ap_pass, sizeof(tmp.ap_pass));
+        if (nvs_get_u8(h, "ulen", &u8) == ESP_OK) tmp.unlock_enabled = u8 != 0;
+        nvs_get_u8(h, "ulbus", &tmp.unlock_bus);
+        nvs_get_u32(h, "ulid", &tmp.unlock_id);
+        if (nvs_get_u8(h, "ulext", &u8) == ESP_OK) tmp.unlock_ext = u8 != 0;
+        nvs_get_u32(h, "ulms", &tmp.unlock_ms);
+        nvs_get_u32(h, "ulgap", &tmp.unlock_gap_ms);
     } else {
         goto out; /* written by a newer firmware with an unknown layout */
     }
@@ -162,6 +174,17 @@ static bool load(bool *migrated)
     if (!config_bitrate_valid(tmp.bitrate1)) tmp.bitrate1 = 250;
     if (!config_bitrate_valid(tmp.bitrate2)) tmp.bitrate2 = 250;
     if (!config_xtal_valid(tmp.xtal_mhz)) tmp.xtal_mhz = 0;
+    if (!config_unlock_valid(tmp.unlock_bus, tmp.unlock_id, tmp.unlock_ext, (long)tmp.unlock_ms,
+                             (long)tmp.unlock_gap_ms)) {
+        config_t d;
+        config_defaults(&d);
+        tmp.unlock_enabled = false;
+        tmp.unlock_bus = d.unlock_bus;
+        tmp.unlock_id = d.unlock_id;
+        tmp.unlock_ext = d.unlock_ext;
+        tmp.unlock_ms = d.unlock_ms;
+        tmp.unlock_gap_ms = d.unlock_gap_ms;
+    }
 
     g_cfg = tmp;
     filter_import_raw(std_bits, ext, ext_count);

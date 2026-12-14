@@ -194,6 +194,17 @@ static int uri_bus(httpd_req_t *req)
 
 /* ---------------- live data ---------------- */
 
+static int build_dir(char *buf, size_t size, int dir)
+{
+    const gateway_dir_counters_t *c = &g_counters.dir[dir];
+    return snprintf(buf, size,
+        "{\"fwd\":%u,\"blk\":%u,\"off\":%u,\"drop\":%u,\"ulk\":%u,\"q\":%u,\"qpk\":%u,\"qsz\":%u}",
+        (unsigned)atomic_load(&c->forwarded), (unsigned)atomic_load(&c->blocked),
+        (unsigned)atomic_load(&c->not_forwarded), (unsigned)atomic_load(&c->dropped),
+        (unsigned)atomic_load(&c->unlocked),
+        gateway_queue_depth(dir), gateway_queue_peak(dir), gateway_queue_size());
+}
+
 static int build_live(char *buf, size_t size)
 {
     can1_status_t c1;
@@ -201,17 +212,22 @@ static int build_live(char *buf, size_t size)
     can1_get_status(&c1);
     gateway_get_can2_status(&c2);
     const gateway_counters_t *g = &g_counters;
+    char d12[160], d21[160];
+    build_dir(d12, sizeof(d12), GW_DIR_1TO2);
+    build_dir(d21, sizeof(d21), GW_DIR_2TO1);
     return snprintf(buf, size,
         "\"up\":%llu,"
-        "\"b1\":{\"st\":\"%s\",\"br\":%u,\"lo\":%s,\"rx\":%u,\"tx\":%u,\"tec\":%u,\"rec\":%u,"
+        "\"b1\":{\"st\":\"%s\",\"br\":%u,\"lo\":%s,\"rx\":%u,\"tx\":%u,\"fail\":%u,\"tec\":%u,\"rec\":%u,"
         "\"err\":%u,\"miss\":%u,\"boff\":%u,\"load\":%u,\"untracked\":%u,\"qpk\":%u,\"qsz\":%u},"
         "\"b2\":{\"st\":\"%s\",\"br\":%u,\"xtal\":%u,\"rx\":%u,\"tx\":%u,\"fail\":%u,\"tec\":%u,"
         "\"rec\":%u,\"ovf\":%u,\"boff\":%u,\"load\":%u,\"untracked\":%u},"
-        "\"gw\":{\"on\":%s,\"fwd\":%u,\"blk\":%u,\"off\":%u,\"drop\":%u,\"q\":%u,\"qpk\":%u,\"qsz\":%u,"
-        "\"fg\":%u,\"cg\":%u}",
+        "\"gw\":{\"on\":%s,\"d12\":%s,\"d21\":%s,\"fg\":%u,\"cg\":%u},"
+        "\"ul\":{\"on\":%s,\"bus\":%u,\"id\":%u,\"ext\":%s,\"ms\":%u,\"gap\":%u,\"rem\":%u,"
+        "\"pr\":%s,\"n\":%u}",
         (unsigned long long)(esp_timer_get_time() / 1000),
         c1.state, (unsigned)g_cfg.bitrate1, g_cfg.listen_only1 ? "true" : "false",
         (unsigned)atomic_load(&g->can1_rx), (unsigned)atomic_load(&g->can1_tx),
+        (unsigned)atomic_load(&g->can1_tx_fail),
         (unsigned)c1.tec, (unsigned)c1.rec, (unsigned)c1.bus_errors, (unsigned)c1.rx_missed,
         (unsigned)c1.busoff_count, (unsigned)atomic_load(&s_load[0]), (unsigned)stats_untracked(0),
         (unsigned)c1.rx_queue_peak, (unsigned)CAN1_RX_QUEUE_LEN,
@@ -220,11 +236,12 @@ static int build_live(char *buf, size_t size)
         (unsigned)atomic_load(&g->can2_tx_fail), (unsigned)c2.tec, (unsigned)c2.rec,
         (unsigned)atomic_load(&g->can2_rx_ovf), (unsigned)atomic_load(&g->can2_busoff),
         (unsigned)atomic_load(&s_load[1]), (unsigned)stats_untracked(1),
-        g_cfg.forwarding ? "true" : "false",
-        (unsigned)atomic_load(&g->forwarded), (unsigned)atomic_load(&g->blocked),
-        (unsigned)atomic_load(&g->not_forwarded), (unsigned)atomic_load(&g->dropped),
-        gateway_queue_depth(), gateway_queue_peak(), gateway_queue_size(),
-        (unsigned)filter_generation(), (unsigned)stats_clear_generation());
+        g_cfg.forwarding ? "true" : "false", d12, d21,
+        (unsigned)filter_generation(), (unsigned)stats_clear_generation(),
+        g_cfg.unlock_enabled ? "true" : "false", (unsigned)g_cfg.unlock_bus, (unsigned)g_cfg.unlock_id,
+        g_cfg.unlock_ext ? "true" : "false", (unsigned)g_cfg.unlock_ms, (unsigned)g_cfg.unlock_gap_ms,
+        (unsigned)gateway_unlock_remaining_ms(), gateway_unlock_present() ? "true" : "false",
+        (unsigned)atomic_load(&g->unlock_triggers));
 }
 
 typedef struct {
@@ -298,7 +315,7 @@ static void push_task(void *arg)
     uint32_t prev_bits[2] = {0, 0};
     int64_t prev_t = esp_timer_get_time();
     uint32_t seen_clear = stats_clear_generation();
-    static char live[1024];
+    static char live[1536];
     TickType_t wake = xTaskGetTickCount();
 
     for (;;) {
@@ -605,6 +622,27 @@ static esp_err_t forwarding_put(httpd_req_t *req)
     }
     cJSON_Delete(root);
     return ok ? send_ok(req) : send_error(req, "400 Bad Request", "enabled must be true or false");
+}
+
+static esp_err_t unlock_put(httpd_req_t *req)
+{
+    if (!guard_write(req, true)) {
+        return ESP_OK;
+    }
+    cJSON *root = read_json(req);
+    if (!root) {
+        return ESP_OK;
+    }
+    /* Missing keys keep their current value. */
+    config_t next = g_cfg;
+    char err[96];
+    bool ok = config_unlock_from_json(root, &next, err, sizeof(err));
+    cJSON_Delete(root);
+    if (!ok) {
+        return send_error(req, "400 Bad Request", err);
+    }
+    gateway_set_unlock(&next);
+    return send_ok(req);
 }
 
 static bool parse_hex_bytes(const char *s, uint8_t *out, uint8_t *count)
@@ -1046,6 +1084,7 @@ bool web_start(void)
         {.uri = "/api/filters", .method = HTTP_DELETE, .handler = filters_delete},
         {.uri = "/api/bus/*", .method = HTTP_PUT, .handler = bus_put},
         {.uri = "/api/forwarding", .method = HTTP_PUT, .handler = forwarding_put},
+        {.uri = "/api/unlock", .method = HTTP_PUT, .handler = unlock_put},
         {.uri = "/api/tx", .method = HTTP_POST, .handler = tx_post},
         {.uri = "/api/dbc/*", .method = HTTP_GET, .handler = dbc_get},
         {.uri = "/api/dbc/*", .method = HTTP_PUT, .handler = dbc_put},

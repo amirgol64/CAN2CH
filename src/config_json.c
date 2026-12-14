@@ -19,6 +19,12 @@ void config_defaults(config_t *cfg)
     cfg->forwarding = true;
     cfg->xtal_mhz = 0;
     strcpy(cfg->ap_pass, AP_PASS_DEFAULT);
+    cfg->unlock_enabled = false;
+    cfg->unlock_bus = UNLOCK_BUS_DEFAULT;
+    cfg->unlock_id = UNLOCK_ID_DEFAULT;
+    cfg->unlock_ext = true;
+    cfg->unlock_ms = UNLOCK_MS_DEFAULT;
+    cfg->unlock_gap_ms = UNLOCK_GAP_DEFAULT;
 }
 
 bool config_ap_pass_valid(const char *pass)
@@ -56,6 +62,13 @@ bool config_xtal_valid(int mhz)
     return mhz == 0 || mhz == 8 || mhz == 12 || mhz == 16 || mhz == 20;
 }
 
+bool config_unlock_valid(int bus, uint32_t id, bool ext, long ms, long gap_ms)
+{
+    return (bus == 1 || bus == 2) && id <= (ext ? CAN_EXT_ID_MAX : CAN_STD_ID_MAX) &&
+           ms >= UNLOCK_MS_MIN && ms <= UNLOCK_MS_MAX &&
+           gap_ms >= UNLOCK_GAP_MIN && gap_ms <= UNLOCK_GAP_MAX;
+}
+
 bool config_parse_hex_id(const char *s, uint32_t *id)
 {
     if (!s || !*s) {
@@ -84,6 +97,16 @@ char *config_to_json(const config_t *cfg)
     cJSON_AddNumberToObject(b2, "xtal_mhz", cfg->xtal_mhz);
 
     cJSON_AddBoolToObject(root, "forwarding", cfg->forwarding);
+
+    char trig[12];
+    snprintf(trig, sizeof(trig), "0x%lX", (unsigned long)cfg->unlock_id);
+    cJSON *ul = cJSON_AddObjectToObject(root, "unlock");
+    cJSON_AddBoolToObject(ul, "enabled", cfg->unlock_enabled);
+    cJSON_AddNumberToObject(ul, "bus", cfg->unlock_bus);
+    cJSON_AddStringToObject(ul, "id", trig);
+    cJSON_AddBoolToObject(ul, "ext", cfg->unlock_ext);
+    cJSON_AddNumberToObject(ul, "delay_ms", cfg->unlock_ms);
+    cJSON_AddNumberToObject(ul, "rearm_ms", cfg->unlock_gap_ms);
 
     cJSON *wifi = cJSON_AddObjectToObject(root, "wifi");
     cJSON_AddStringToObject(wifi, "ssid", cfg->wifi_ssid);
@@ -131,6 +154,68 @@ bool config_json_id(const cJSON *item, uint32_t *id)
         return config_parse_hex_id(item->valuestring, id);
     }
     return false;
+}
+
+bool config_unlock_from_json(const cJSON *ul, config_t *cfg, char *err, size_t err_len)
+{
+    if (!cJSON_IsObject(ul)) {
+        return fail(err, err_len, "unlock must be an object");
+    }
+    bool enabled = cfg->unlock_enabled;
+    int bus = cfg->unlock_bus;
+    uint32_t id = cfg->unlock_id;
+    bool ext = cfg->unlock_ext;
+    double ms = cfg->unlock_ms;
+    double gap = cfg->unlock_gap_ms;
+    const cJSON *v;
+
+    if ((v = cJSON_GetObjectItem(ul, "enabled"))) {
+        if (!cJSON_IsBool(v)) {
+            return fail(err, err_len, "unlock.enabled must be true or false");
+        }
+        enabled = cJSON_IsTrue(v);
+    }
+    if ((v = cJSON_GetObjectItem(ul, "bus"))) {
+        if (!cJSON_IsNumber(v) || (v->valuedouble != 1 && v->valuedouble != 2)) {
+            return fail(err, err_len, "unlock.bus must be 1 or 2");
+        }
+        bus = v->valueint;
+    }
+    if ((v = cJSON_GetObjectItem(ul, "ext"))) {
+        if (!cJSON_IsBool(v)) {
+            return fail(err, err_len, "unlock.ext must be true or false");
+        }
+        ext = cJSON_IsTrue(v);
+    }
+    if ((v = cJSON_GetObjectItem(ul, "id"))) {
+        if (!config_json_id(v, &id)) {
+            return fail(err, err_len, "unlock.id is not a valid CAN ID");
+        }
+    }
+    if ((v = cJSON_GetObjectItem(ul, "delay_ms"))) {
+        if (!cJSON_IsNumber(v) || !(v->valuedouble >= UNLOCK_MS_MIN && v->valuedouble <= UNLOCK_MS_MAX) ||
+            v->valuedouble != (double)(uint32_t)v->valuedouble) {
+            return fail(err, err_len, "unlock.delay_ms must be a whole number from 1 to 600000");
+        }
+        ms = v->valuedouble;
+    }
+    if ((v = cJSON_GetObjectItem(ul, "rearm_ms"))) {
+        if (!cJSON_IsNumber(v) || !(v->valuedouble >= UNLOCK_GAP_MIN && v->valuedouble <= UNLOCK_GAP_MAX) ||
+            v->valuedouble != (double)(uint32_t)v->valuedouble) {
+            return fail(err, err_len, "unlock.rearm_ms must be a whole number from 10 to 600000");
+        }
+        gap = v->valuedouble;
+    }
+    if (!ext && id > CAN_STD_ID_MAX) {
+        return fail(err, err_len, "unlock.id: standard IDs go up to 0x7FF");
+    }
+    cfg->unlock_enabled = enabled;
+    cfg->unlock_bus = (uint8_t)bus;
+    cfg->unlock_id = id;
+    cfg->unlock_ext = ext;
+    cfg->unlock_ms = (uint32_t)ms;
+    cfg->unlock_gap_ms = (uint32_t)gap;
+    return true;
 }
 
 bool config_from_json(const char *json, config_t *cfg, char *err, size_t err_len)
@@ -185,6 +270,13 @@ bool config_from_json(const char *json, config_t *cfg, char *err, size_t err_len
             goto done;
         }
         next.forwarding = cJSON_IsTrue(v);
+    }
+
+    const cJSON *ul = cJSON_GetObjectItem(root, "unlock");
+    if (ul) {
+        if (!config_unlock_from_json(ul, &next, err, err_len)) {
+            goto done;
+        }
     }
 
     const cJSON *wifi = cJSON_GetObjectItem(root, "wifi");

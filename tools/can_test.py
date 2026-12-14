@@ -1,7 +1,8 @@
 """Bench tests for the CAN gateway, using python-can (PEAK PCAN-USB by default).
 
 Wiring: the --channel adapter goes on the gateway's CAN1 side (it transmits),
-the optional --rx-channel adapter goes on the CAN2 side (it listens). Each bus
+the optional --rx-channel adapter goes on the CAN2 side (it listens). The
+reverse test swaps the roles to check forwarding from CAN2 to CAN1. Each bus
 needs 120 ohm termination at both ends.
 
     pip install python-can pyserial
@@ -13,7 +14,7 @@ needs 120 ohm termination at both ends.
     # one adapter: results are read back from the gateway's own counters
     python tools/can_test.py --channel PCAN_USBBUS1 --port COM12 sweep burst
 
-Tests: sweep, toggle, burst, latency, all.
+Tests: sweep, toggle, burst, latency, reverse, all.
 The gateway is reached over HTTP (--host) or its serial console (--port); one
 of the two is needed for the toggle test and for any single-adapter run.
 """
@@ -65,8 +66,10 @@ class HttpDevice:
 
     def counters(self):
         s = self._request("GET", "/api/status")
-        return {"rx1": s["b1"]["rx"], "forwarded": s["gw"]["fwd"], "blocked": s["gw"]["blk"],
-                "dropped": s["gw"]["drop"], "tx2": s["b2"]["tx"], "missed": s["b1"]["miss"]}
+        d12, d21 = s["gw"]["d12"], s["gw"]["d21"]
+        return {"rx1": s["b1"]["rx"], "forwarded": d12["fwd"], "blocked": d12["blk"],
+                "dropped": d12["drop"], "tx2": s["b2"]["tx"], "missed": s["b1"]["miss"],
+                "forwarded21": d21["fwd"], "blocked21": d21["blk"], "dropped21": d21["drop"]}
 
 
 class SerialDevice:
@@ -119,9 +122,12 @@ class SerialDevice:
                 raise RuntimeError("could not read the gateway status over serial:\n" + text)
             return int(m.group(1))
 
-        return {"rx1": grab(r"CAN1 .*?rx (\d+)"), "forwarded": grab(r"forwarded (\d+)"),
-                "blocked": grab(r"blocked (\d+)"), "dropped": grab(r"dropped (\d+)"),
-                "tx2": grab(r"CAN2 .*?tx (\d+)"), "missed": grab(r"missed (\d+)")}
+        return {"rx1": grab(r"CAN1 .*?rx (\d+)"), "forwarded": grab(r"CAN1->CAN2 forwarded (\d+)"),
+                "blocked": grab(r"CAN1->CAN2 .*?blocked (\d+)"), "dropped": grab(r"CAN1->CAN2 .*?dropped (\d+)"),
+                "tx2": grab(r"CAN2 .*?tx (\d+)"), "missed": grab(r"missed (\d+)"),
+                "forwarded21": grab(r"CAN2->CAN1 forwarded (\d+)"),
+                "blocked21": grab(r"CAN2->CAN1 .*?blocked (\d+)"),
+                "dropped21": grab(r"CAN2->CAN1 .*?dropped (\d+)")}
 
 
 # ---------------------------------------------------------------- helpers --
@@ -145,12 +151,12 @@ class Bench:
         if self.rx:
             self.rx.shutdown()
 
-    def send(self, can_id, ext, data):
+    def send(self, can_id, ext, data, bus=None):
         msg = can.Message(arbitration_id=can_id, is_extended_id=ext, data=data)
         deadline = time.time() + 2
         while True:
             try:
-                self.tx.send(msg, timeout=0.2)
+                (bus or self.tx).send(msg, timeout=0.2)
                 return
             except can.CanError:
                 # Adapter transmit queue full: the bus is the bottleneck.
@@ -158,14 +164,15 @@ class Bench:
                     raise
                 time.sleep(0.0005)
 
-    def drain(self, seconds=0.3):
-        """Collect everything that arrives on the CAN2 side until it goes quiet."""
+    def drain(self, seconds=0.3, bus=None):
+        """Collect everything that arrives on the CAN2 side (or `bus`) until it goes quiet."""
         out = []
-        if not self.rx:
+        bus = bus or self.rx
+        if not bus:
             time.sleep(seconds)
             return out
         while True:
-            msg = self.rx.recv(timeout=seconds)
+            msg = bus.recv(timeout=seconds)
             if msg is None:
                 return out
             if not msg.is_error_frame:
@@ -190,13 +197,18 @@ def report(name, ok, detail):
 
 # ------------------------------------------------------------------ tests --
 
+def sweep_ids():
+    ids = [(i, False) for i in range(0x800)]
+    ids += [(i, True) for i in (0x0, 0x182, 0x7FF, 0x800, 0x18FF50E5, 0x0CF00400, 0x1FFFFFFF)]
+    ids += [(i, True) for i in range(0x18DA0000, 0x18DA0040)]
+    return ids
+
+
 def test_sweep(b):
     """Every ID except the blocked ones must come out on CAN2."""
     b.need("needs --rx-channel, or --host/--port to read counters", b.rx or b.dev)
     blocked = b.blocked()
-    ids = [(i, False) for i in range(0x800)]
-    ids += [(i, True) for i in (0x0, 0x182, 0x7FF, 0x800, 0x18FF50E5, 0x0CF00400, 0x1FFFFFFF)]
-    ids += [(i, True) for i in range(0x18DA0000, 0x18DA0040)]
+    ids = sweep_ids()
     expected = [key for key in ids if key not in blocked]
 
     b.drain(0.2)
@@ -341,7 +353,42 @@ def test_latency(b):
                   % (len(deltas), med * 1e6, worst * 1e6, frame_s * 1e6))
 
 
-TESTS = {"sweep": test_sweep, "toggle": test_toggle, "burst": test_burst, "latency": test_latency}
+def test_reverse(b):
+    """Sent on CAN2, every ID except the blocked ones must come out on CAN1."""
+    b.need("needs --rx-channel: the CAN2 adapter sends in this test", b.rx)
+    blocked = b.blocked()
+    ids = sweep_ids()
+    expected = [key for key in ids if key not in blocked]
+
+    b.drain(0.2, bus=b.tx)
+    before = b.dev.counters() if b.dev else None
+    for can_id, ext in ids:
+        b.send(can_id, ext, struct.pack(">I", can_id), bus=b.rx)
+    got = b.drain(0.5, bus=b.tx)
+
+    seen = [(m.arbitration_id, m.is_extended_id) for m in got]
+    missing = sorted(set(expected) - set(seen))
+    leaked = sorted(set(seen) & blocked)
+    ok = not missing and not leaked and seen == expected
+    notes = ["%d sent on CAN2, %d received on CAN1 (expected %d)" % (len(ids), len(seen), len(expected))]
+    if missing:
+        notes.append("missing: " + ", ".join("0x%X" % i for i, _ in missing[:8]))
+    if leaked:
+        notes.append("blocked IDs that got through: " + ", ".join("0x%X" % i for i, _ in leaked))
+    if not missing and not leaked and seen != expected:
+        notes.append("order changed" if len(seen) == len(expected) else "duplicates received")
+    if before:
+        after = b.dev.counters()
+        fwd = after["forwarded21"] - before["forwarded21"]
+        blk = after["blocked21"] - before["blocked21"]
+        drop = after["dropped21"] - before["dropped21"]
+        notes.append("gateway counted %d forwarded, %d blocked, %d dropped" % (fwd, blk, drop))
+        ok = ok and fwd == len(expected) and blk == len(ids) - len(expected) and drop == 0
+    return report("reverse", ok, "; ".join(notes))
+
+
+TESTS = {"sweep": test_sweep, "toggle": test_toggle, "burst": test_burst, "latency": test_latency,
+         "reverse": test_reverse}
 
 
 def main():

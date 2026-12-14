@@ -17,7 +17,28 @@ typedef struct {
     char admin_salt[17]; /* hex */
     char admin_hash[65]; /* hex sha256(salt + password), empty = auth off */
     char ap_pass[64];    /* fallback access point WPA2 password, 8-63 chars */
+    /*
+     * Timed unblock: when the trigger ID appears on unlock_bus, the
+     * blocklist is ignored in both directions for unlock_ms, once. Frames
+     * that keep arriving do not extend it; the trigger has to stay silent
+     * for unlock_gap_ms before it can open the window again.
+     */
+    bool unlock_enabled;
+    bool unlock_ext;
+    uint8_t unlock_bus;  /* 1 or 2: the bus the trigger is received on */
+    uint32_t unlock_id;
+    uint32_t unlock_ms;
+    uint32_t unlock_gap_ms;
 } config_t;
+
+#define UNLOCK_BUS_DEFAULT 2
+#define UNLOCK_ID_DEFAULT 0x18F00503u /* extended */
+#define UNLOCK_MS_DEFAULT 1000
+#define UNLOCK_MS_MIN 1
+#define UNLOCK_MS_MAX 600000 /* 10 minutes */
+#define UNLOCK_GAP_DEFAULT 500
+#define UNLOCK_GAP_MIN 10
+#define UNLOCK_GAP_MAX 600000
 
 /* Fallback access point: SSID is AP_SSID_PREFIX "-XXXX" (end of the MAC). */
 #define AP_SSID_PREFIX "CAN-Filter"
@@ -32,6 +53,8 @@ void config_defaults(config_t *cfg);
 void config_default_filters(void);
 bool config_bitrate_valid(int kbps);
 bool config_xtal_valid(int mhz);
+/* Timed unblock trigger: bus 1 or 2, a standard ID up to 0x7FF, times in range. */
+bool config_unlock_valid(int bus, uint32_t id, bool ext, long ms, long gap_ms);
 /* WPA2 needs 8 to 63 printable ASCII characters. */
 bool config_ap_pass_valid(const char *pass);
 /* Parses "0x1A2" or "1A2" (always hex). */
@@ -39,6 +62,11 @@ bool config_parse_hex_id(const char *s, uint32_t *id);
 /* A CAN ID in JSON: either a number or a hex string. */
 struct cJSON;
 bool config_json_id(const struct cJSON *item, uint32_t *id);
+/*
+ * Apply an "unlock" object ({enabled, bus, id, ext, delay_ms, rearm_ms}; missing keys
+ * keep their value) to *cfg. Nothing is changed unless all of it is valid.
+ */
+bool config_unlock_from_json(const struct cJSON *obj, config_t *cfg, char *err, size_t err_len);
 
 /* Returns a malloc'd JSON string (config + blocklist, no secrets). */
 char *config_to_json(const config_t *cfg);

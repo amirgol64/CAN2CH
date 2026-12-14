@@ -313,6 +313,8 @@ static void test_config_json(void)
     config_default_filters();
     CHECK(cfg.bitrate1 == 250 && cfg.bitrate2 == 250 && cfg.forwarding && !cfg.listen_only1);
     CHECK(filter_count() == 2 && filter_blocked(0x182, false) && filter_blocked(0x427, false));
+    CHECK(!cfg.unlock_enabled && cfg.unlock_bus == 2 && cfg.unlock_id == 0x18F00503 && cfg.unlock_ext &&
+          cfg.unlock_ms == 1000 && cfg.unlock_gap_ms == 500);
 
     cfg.bitrate1 = 500;
     cfg.bitrate2 = 125;
@@ -323,6 +325,12 @@ static void test_config_json(void)
     strcpy(cfg.wifi_pass, "secret");
     strcpy(cfg.admin_hash, "abc");
     filter_add(0x18FF50E5, true);
+    cfg.unlock_enabled = true;
+    cfg.unlock_bus = 1;
+    cfg.unlock_id = 0x321;
+    cfg.unlock_ext = false;
+    cfg.unlock_ms = 2500;
+    cfg.unlock_gap_ms = 75;
 
     char *json = config_to_json(&cfg);
     CHECK(json != NULL);
@@ -338,6 +346,8 @@ static void test_config_json(void)
     CHECK(back.bitrate1 == 500 && back.bitrate2 == 125);
     CHECK(back.listen_only1 && !back.forwarding && back.xtal_mhz == 8);
     CHECK(strcmp(back.wifi_ssid, "My \"Net\"") == 0);
+    CHECK(back.unlock_enabled && back.unlock_bus == 1 && back.unlock_id == 0x321 && !back.unlock_ext &&
+          back.unlock_ms == 2500 && back.unlock_gap_ms == 75);
     CHECK(filter_count() == 3);
     CHECK(filter_blocked(0x182, false) && filter_blocked(0x427, false) && filter_blocked(0x18FF50E5, true));
     free(json);
@@ -345,6 +355,13 @@ static void test_config_json(void)
     /* Partial documents only change what they mention. */
     CHECK(config_from_json("{\"bus2\":{\"bitrate\":1000}}", &back, err, sizeof(err)));
     CHECK(back.bitrate2 == 1000 && back.bitrate1 == 500 && filter_count() == 3);
+    CHECK(config_from_json("{\"unlock\":{\"enabled\":false,\"delay_ms\":600000}}", &back, err, sizeof(err)));
+    CHECK(!back.unlock_enabled && back.unlock_ms == 600000 && back.unlock_id == 0x321 && back.unlock_bus == 1 &&
+          back.unlock_gap_ms == 75);
+    CHECK(config_from_json("{\"unlock\":{\"rearm_ms\":10}}", &back, err, sizeof(err)));
+    CHECK(back.unlock_gap_ms == 10 && back.unlock_ms == 600000);
+    CHECK(config_from_json("{\"unlock\":{\"bus\":2,\"id\":\"18F00503\",\"ext\":true}}", &back, err, sizeof(err)));
+    CHECK(back.unlock_bus == 2 && back.unlock_id == 0x18F00503 && back.unlock_ext);
 
     /* IDs may be numbers or hex strings. */
     CHECK(config_from_json("{\"filters\":[{\"id\":256},{\"id\":\"0x1ABCDEF\",\"ext\":true},{\"id\":\"7ff\"}]}",
@@ -364,6 +381,18 @@ static void test_config_json(void)
         "{\"filters\":[{\"id\":\"xyz\"}]}",
         "{\"filters\":[{\"id\":536870912,\"ext\":true}]}",
         "{\"filters\":{}}",
+        "{\"unlock\":[]}",
+        "{\"unlock\":{\"bus\":3}}",
+        "{\"unlock\":{\"enabled\":1}}",
+        "{\"unlock\":{\"id\":\"0x800\",\"ext\":false}}",
+        "{\"unlock\":{\"delay_ms\":0}}",
+        "{\"unlock\":{\"delay_ms\":600001}}",
+        "{\"unlock\":{\"delay_ms\":1.5}}",
+        "{\"unlock\":{\"delay_ms\":1e30}}",
+        "{\"unlock\":{\"rearm_ms\":9}}",
+        "{\"unlock\":{\"rearm_ms\":600001}}",
+        "{\"unlock\":{\"rearm_ms\":\"500\"}}",
+        "{\"bus1\":{\"bitrate\":125},\"unlock\":{\"id\":\"zz\"}}",
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         err[0] = '\0';
@@ -379,6 +408,11 @@ static void test_config_json(void)
     CHECK(!config_parse_hex_id("20000000", &id));
     CHECK(!config_parse_hex_id("", &id));
     CHECK(!config_parse_hex_id("12z", &id));
+
+    CHECK(config_unlock_valid(1, 0x7FF, false, 1, 10) && config_unlock_valid(2, 0x1FFFFFFF, true, 600000, 600000));
+    CHECK(!config_unlock_valid(0, 0x100, false, 1000, 500) && !config_unlock_valid(1, 0x800, false, 1000, 500));
+    CHECK(!config_unlock_valid(1, 0x100, false, 0, 500) && !config_unlock_valid(1, 0x100, false, 600001, 500));
+    CHECK(!config_unlock_valid(1, 0x100, false, 1000, 9) && !config_unlock_valid(1, 0x100, false, 1000, 600001));
 }
 #endif
 

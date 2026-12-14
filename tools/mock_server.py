@@ -29,13 +29,24 @@ class Sim:
         self.dbc = {1: None, 2: None}
         self.password = None
         self.sessions = set()
-        self.counters = dict(rx1=0, tx1=0, fwd=0, blk=0, off=0, drop=0, tx2=0, rx2=0)
+        self.counters = dict(rx1=0, tx1=0, tx2=0, rx2=0)
+        # per direction: index 0 = CAN1 -> CAN2, 1 = CAN2 -> CAN1
+        self.dirs = [dict(fwd=0, blk=0, off=0, drop=0, ulk=0) for _ in range(2)]
+        # timed unblock: trigger settings, window end and last trigger frame (time.time()),
+        # and how often the window opened
+        self.unlock = dict(enabled=True, bus=2, id=0x18F00503, ext=True, delay_ms=1000, rearm_ms=500)
+        self.unlock_until = 0.0
+        self.unlock_seen = None
+        self.unlock_n = 0
         self.load = [0, 0]
         # (bus, id, ext, period_s)
         self.sources = [(1, 0x100 + i * 0x11, False, random.choice([0.01, 0.02, 0.05, 0.1, 0.5])) for i in range(24)]
         self.sources += [(1, 0x182, False, 0.02), (1, 0x427, False, 0.1),
                          (1, 0x18FF50E5, True, 0.1), (1, 0x0CF00400, True, 0.02),
-                         (2, 0x7E8, False, 0.2), (2, 0x18DAF110, True, 1.0)]
+                         (2, 0x7E8, False, 0.2), (2, 0x18DAF110, True, 1.0),
+                         (2, 0x18F00503, True, 0.02)]  # the default timed-unblock trigger
+        # Sent in bursts: 3 s every 20 ms, then 3 s silent.
+        self.bursty = {(2, 0x18F00503, True)}
         self.rows = {}   # (bus, id, ext) -> [count, dlc, data, last_time]
         self.dirty = set()
         self.next_due = {src: time.time() + random.random() for src in self.sources}
@@ -46,7 +57,10 @@ class Sim:
         for src in self.sources:
             bus, can_id, ext, period = src
             while self.next_due[src] <= now:
+                t = self.next_due[src]
                 self.next_due[src] += period
+                if src[:3] in self.bursty and t % 6.0 >= 3.0:
+                    continue
                 self.frame(bus, can_id, ext, bytes(random.getrandbits(8) for _ in range(8)), now)
                 bits[bus - 1] += 131 if ext else 111
         for b in range(2):
@@ -60,28 +74,43 @@ class Sim:
         row[1], row[2], row[3] = len(data), data, now
         self.dirty.add(key)
         c = self.counters
-        if bus == 1:
-            c["rx1"] += 1
-            if not self.forwarding:
-                c["off"] += 1
-            elif (can_id, ext) in self.filters:
-                c["blk"] += 1
-            else:
-                c["fwd"] += 1
-                c["tx2"] += 1
+        c["rx1" if bus == 1 else "rx2"] += 1
+        d = self.dirs[bus - 1]
+        u = self.unlock
+        if (u["bus"], u["id"], u["ext"]) == (bus, can_id, ext):
+            # Only an appearance opens the window: the first frame after a silence.
+            appeared = self.unlock_seen is None or now - self.unlock_seen > u["rearm_ms"] / 1000
+            self.unlock_seen = now
+            if appeared and u["enabled"]:
+                self.unlock_until = now + u["delay_ms"] / 1000
+                self.unlock_n += 1
+        blocked = (can_id, ext) in self.filters
+        if not self.forwarding or (bus == 2 and self.cfg["lo1"]):
+            d["off"] += 1
+        elif blocked and now >= self.unlock_until:
+            d["blk"] += 1
         else:
-            c["rx2"] += 1
+            d["fwd"] += 1
+            d["ulk"] += blocked
+            c["tx2" if bus == 1 else "tx1"] += 1
 
     def live(self):
         c = self.counters
         return {
             "up": int((time.time() - START) * 1000),
-            "b1": dict(st="running", br=self.cfg["br1"], lo=self.cfg["lo1"], rx=c["rx1"], tx=c["tx1"],
+            "b1": dict(st="running", br=self.cfg["br1"], lo=self.cfg["lo1"], rx=c["rx1"], tx=c["tx1"], fail=0,
                        tec=0, rec=0, err=0, miss=0, boff=0, load=self.load[0], untracked=0, qpk=7, qsz=1024),
             "b2": dict(st="active", br=self.cfg["br2"], xtal=self.cfg["xtal"] or 16, rx=c["rx2"], tx=c["tx2"],
                        fail=0, tec=0, rec=0, ovf=0, boff=0, load=self.load[1], untracked=0),
-            "gw": dict(on=self.forwarding, fwd=c["fwd"], blk=c["blk"], off=c["off"], drop=c["drop"],
-                       q=random.randint(0, 3), qpk=12, qsz=2048, fg=self.filter_gen, cg=self.clear_gen),
+            "gw": dict(on=self.forwarding,
+                       d12=dict(self.dirs[0], q=random.randint(0, 3), qpk=12, qsz=2048),
+                       d21=dict(self.dirs[1], q=random.randint(0, 1), qpk=3, qsz=2048),
+                       fg=self.filter_gen, cg=self.clear_gen),
+            "ul": dict(on=self.unlock["enabled"], bus=self.unlock["bus"], id=self.unlock["id"],
+                       ext=self.unlock["ext"], ms=self.unlock["delay_ms"], gap=self.unlock["rearm_ms"],
+                       n=self.unlock_n,
+                       pr=self.unlock_seen is not None and time.time() - self.unlock_seen <= self.unlock["rearm_ms"] / 1000,
+                       rem=max(0, int((self.unlock_until - time.time()) * 1000)) if self.unlock["enabled"] else 0),
         }
 
     def entries(self, keys):
@@ -146,6 +175,7 @@ async def config_get(request):
         "bus1": {"bitrate": sim.cfg["br1"], "listen_only": sim.cfg["lo1"]},
         "bus2": {"bitrate": sim.cfg["br2"], "xtal_mhz": sim.cfg["xtal"]},
         "forwarding": sim.forwarding,
+        "unlock": dict(sim.unlock, id="0x%X" % sim.unlock["id"]),
         "wifi": {"ssid": "MockNet"},
         "filters": [{"id": "0x%X" % i, "ext": e} for i, e in sorted(sim.filters, key=lambda f: (f[1], f[0]))],
     })
@@ -159,7 +189,33 @@ async def config_put(request):
         sim.filters = {(parse_id(f["id"]), bool(f.get("ext"))) for f in data["filters"]}
         sim.filter_gen += 1
     sim.forwarding = data.get("forwarding", sim.forwarding)
+    if "unlock" in data:
+        return set_unlock(data["unlock"])
     return ok()
+
+
+def set_unlock(data):
+    u = dict(sim.unlock)
+    for key in ("enabled", "bus", "ext", "delay_ms", "rearm_ms"):
+        if key in data:
+            u[key] = data[key]
+    if "id" in data:
+        u["id"] = parse_id(data["id"])
+    if (u["bus"] not in (1, 2) or not 1 <= u["delay_ms"] <= 600000 or not 10 <= u["rearm_ms"] <= 600000
+            or u["id"] > (0x1FFFFFFF if u["ext"] else 0x7FF)):
+        return bad("invalid unlock settings")
+    if not u["enabled"]:
+        sim.unlock_until = 0.0
+    if (u["bus"], u["id"], u["ext"]) != (sim.unlock["bus"], sim.unlock["id"], sim.unlock["ext"]):
+        sim.unlock_seen = None
+    sim.unlock = u
+    return ok()
+
+
+@routes.put("/api/unlock")
+async def unlock_put(request):
+    guard(request)
+    return set_unlock(await request.json())
 
 
 @routes.get("/api/filters")

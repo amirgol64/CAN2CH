@@ -1,8 +1,9 @@
 # esp32s3-can-gateway — Architecture
 
-A one-way CAN gateway for the Waveshare ESP32-S3-CAN-2CH. It forwards every frame
-received on **CAN1** to **CAN2**, except the IDs on a blocklist you can edit from
-the web UI.
+A two-way CAN gateway for the Waveshare ESP32-S3-CAN-2CH. It forwards every frame
+received on **CAN1** to **CAN2** and every frame received on **CAN2** to **CAN1**,
+except the IDs on a blocklist you can edit from the web UI. The same blocklist
+applies to both directions.
 
 ## 1. Hardware
 
@@ -21,13 +22,14 @@ the web UI.
 |---|---|---|
 | 1 | Framework | ESP-IDF 5.5 |
 | 2 | Build | PlatformIO, upload port selectable (`--upload-port COMx`) |
-| 3 | Direction | CAN1 → CAN2 only. CAN2 RX is shown in the monitor but never forwarded |
-| 4 | Filter | Blocklist: forward everything except the selected IDs |
+| 3 | Direction | Both ways: CAN1 → CAN2 and CAN2 → CAN1. CAN2 → CAN1 is off while CAN1 is listen-only |
+| 4 | Filter | One blocklist for both directions: forward everything except the selected IDs |
+| 4a | Timed unblock | Optional (off by default). One trigger (bus, ID, Std/Ext, delay 1 to 600000 ms, re-arm 10 to 600000 ms; default `0x18F00503` ext on CAN2, 1000 ms, 500 ms). Its appearance suspends the blocklist in both directions once; frames that keep arriving do not extend it; after the re-arm time of silence it can open again; the frame that opens it is forwarded |
 | 5 | Defaults | Blocked: `0x182`, `0x427` (standard 11-bit). Bitrate 250 kbit/s on both buses |
 | 6 | Bitrate | Set independently per bus: 25/50/100/125/250/500/800/1000 kbit/s |
 | 7 | Frames | Standard and extended frames both forwarded and filterable (ID + Std/Ext flag). RTR frames forwarded unchanged |
 | 8 | ID entry | Live list of IDs seen on CAN1, with checkboxes, plus manual hex entry |
-| 9 | Wi-Fi | STA using saved credentials, retried indefinitely. A WPA2 AP named `CAN-Filter-XXXX` (default password `vtron123`, changeable) opens while the STA network is unreachable. DHCP hostname and mDNS name `cangw` (`cangw.local`, best effort: the IP address is the reliable way in) |
+| 9 | Wi-Fi | STA using saved credentials, retried indefinitely. A WPA2 AP named `CAN-Filter-XXXX` (default password `AP_PASS_DEFAULT`, changeable) opens while the STA network is unreachable. DHCP hostname and mDNS name `cangw` (`cangw.local`) on both interfaces; on the AP a small DNS responder also answers `cangw` and `cangw.local` for clients without mDNS (best effort on the STA network: the IP address is the reliable way in) |
 | 10 | Auth | Optional admin password (off by default). Without login the monitor is read-only |
 | 11 | Monitor | Per-ID table (count, rate, last data, DLC, forwarded/blocked) and bus stats, pushed over WebSocket at about 4 Hz |
 | 12 | Frontend | Plain HTML/CSS/JS, gzipped and embedded in the firmware |
@@ -53,16 +55,20 @@ the web UI.
  │   (IRAM, 1024 frames)        │        │ wifi supervisor (1 s timer)   │
  │        │                     │        │ esp_http_server + WebSocket   │
  │ can1_rx_task (prio 20)       │        │   REST API, OTA, DBC upload   │
- │   filter_lookup(id) O(1)     │        │ stats_task: snapshot → WS 4Hz │
- │   stats_update(id)           │        │ config_task: debounce → NVS   │
- │   if pass && fwd_enabled:    │        │ console_task: CLI over USB    │
- │     ring_push(can2_txq) ─────┼──┐     │ button_task: BOOT 5 s reset   │
- │                              │  │     └───────────────────────────────┘
- │ can2_task (prio 19)          │◄─┘
+ │   stats_update(id)           │        │ stats_task: snapshot → WS 4Hz │
+ │   route(1→2): filter O(1)    │        │ config_task: debounce → NVS   │
+ │     ring_push(ring12) ───────┼──┐     │ console_task: CLI over USB    │
+ │                              │  │     │ button_task: BOOT 5 s reset   │
+ │ can2_task (prio 19)          │◄─┘     └───────────────────────────────┘
  │   INT(GPIO18) / TX-done      │
  │   SPI 10 MHz → XL2515 TXB0   │
- │   XL2515 RX → stats (monitor)│
- │   EFLG / bus-off recovery    │
+ │   XL2515 RX → stats_update   │
+ │   route(2→1): filter O(1)    │
+ │     ring_push(ring21) ───────┼──┐
+ │   EFLG / bus-off recovery    │  │
+ │                              │  │
+ │ can1_tx_task (prio 18)       │◄─┘
+ │   twai_transmit (32 queue)   │
  └──────────────────────────────┘
 ```
 
@@ -72,14 +78,15 @@ the web UI.
 |---|---|
 | `can1_twai.c` | TWAI driver setup and bitrate/listen-only changes (requires stopping and restarting the driver). Alert-based error and bus-off handling. 1024-frame driver RX queue, its peak fill sampled for `status` |
 | `xl2515.c` | MCP2515-compatible SPI driver: register access, CNF1–3 calculated for the crystal in use (detected at start-up by timing a loopback frame, or set by hand), load TX buffer, RTS, interrupt service |
-| `gateway.c` | Forwarding loop, lock-free SPSC ring buffer (2048 frames, internal RAM, larger than the CAN1 driver queue so a backlog drains into it), drop counters, queue peak marks. Both tasks feed the task watchdog; CAN1 start-up is retried every second if it fails; the measured XL2515 crystal is cached until CAN2 settings change |
+| `gateway.c` | Forwarding in both directions through one `route()` function (timed unblock trigger, forwarding switch, blocklist, queue). The trigger (bus, ext flag and ID packed into one atomic word) is compared per frame, and the time it was last seen is kept even while the feature is off, so only an appearance after the re-arm silence opens the window; the window end is an atomic millisecond deadline, checked only for blocklisted frames and cleared once expired (so a 49-day clock wrap cannot reopen it). One lock-free SPSC ring buffer per direction (2048 frames each, internal RAM; CAN1 → CAN2 is larger than the CAN1 driver queue so a backlog drains into it), per-direction counters and queue peak marks. A CAN1 transmit task sends what CAN2 received, so the CAN2 task never waits on CAN1; a frame CAN1 cannot accept within 100 ms is abandoned with the stale queue. All three tasks feed the task watchdog; CAN1 start-up is retried every second if it fails; the measured XL2515 crystal is cached until CAN2 settings change |
 | `filter.c` | Standard IDs: a 2048-bit bitmap. Extended IDs: a sorted array with binary search (max 256). Two copies: edits go to the inactive copy, then an atomic pointer swap, so the RX path never takes a lock |
 | `stats.c` | Per-ID counters in an open-addressed hash table (1024 entries, PSRAM), bus load estimate, error counters |
 | `config.c` | Config struct ↔ NVS, one key per setting (layout version 2; the version 1 single blob is migrated on first boot), so new firmware can add settings without losing old ones. Saves debounced by 1 s; the `ver` key is written last. `config_json.c`: JSON serialize/parse (cJSON), defaults, validation |
 | `web.c` | HTTP routes, WebSocket push, session cookie auth, login back-off (1 s per consecutive failure, max 30 s, answered with 429 instead of blocking the server) |
-| `wifi.c` | STA that retries forever (5 s backoff growing to 60 s, only while not associated, so a DHCP exchange is never cut short). A 1 s supervisor timer opens the AP (APSTA) after 20 s without an IP and closes it on GOT_IP. WPA2 AP, mDNS |
+| `wifi.c` | STA that retries forever (5 s backoff growing to 60 s, only while not associated, so a DHCP exchange is never cut short). A 1 s supervisor timer opens the AP (APSTA) after 20 s without an IP and closes it on GOT_IP. WPA2 AP, mDNS on STA and AP |
+| `dns_server.c` | UDP port 53 responder for AP clients that do not use mDNS (the AP's DHCP server names 192.168.4.1 as DNS). Answers A for `cangw` and `cangw.local` with the address of the interface the query came from, no data for other types of those names, NXDOMAIN for everything else |
 | `ota.c` | `esp_ota` streaming upload with sequential erase (short flash stalls). The new image is marked valid only after CAN and web start successfully, otherwise the bootloader rolls back. Also tells planned restarts from crashes: a shutdown handler sets an `RTC_NOINIT` marker before `esp_restart()` |
-| `cli.c` | `esp_console` commands: `status`, `clear`, `block <id>`, `unblock <id>`, `list`, `bitrate <1|2> <kbps>`, `listen on|off`, `xtal <mhz>`, `fwd on|off`, `wifi <ssid> [pass]`, `appass <pass>`, `password <pw>|off`, `send <bus> <id> [data]`, `factory-reset`, `reboot` |
+| `cli.c` | `esp_console` commands: `status`, `clear`, `block <id>`, `unblock <id>`, `list`, `bitrate <1|2> <kbps>`, `listen on|off`, `xtal <mhz>`, `fwd on|off`, `unlock [on|off | <1|2> <id> | delay <ms>]`, `wifi <ssid> [pass]`, `appass <pass>`, `password <pw>|off`, `send <bus> <id> [data]`, `factory-reset`, `reboot` |
 
 ### Frame ordering
 The MCP2515 picks the next frame to send from its TX buffers by priority, not by
@@ -89,12 +96,22 @@ frame lasts about 0.5 ms, and the SPI load takes about 20 µs, so one buffer kee
 up with 100% bus load. Option for later: a "max throughput" mode that rotates
 through all three buffers and gives up ordering.
 
+In the other direction, the TWAI driver keeps its transmit queue in order and
+the ESP32-S3 controller has a single transmit buffer, so frames leave CAN1 in
+CAN2 arrival order.
+
+Neither controller receives its own transmissions (the XL2515 never does, and
+TWAI only with self-reception requested), so a forwarded frame cannot loop
+back.
+
 ### Flash writes and real-time behaviour
 Writing to flash (NVS saves, LittleFS DBC uploads, OTA) disables the cache and
 stalls both cores; only IRAM interrupt handlers keep running. The TWAI ISR is
 in IRAM, so CAN1 frames keep arriving into the 1024-frame driver queue during
 a stall, and the forwarding task drains it into the ring afterwards. CAN2
-output pauses for the length of the stall. OTA uses sequential erase so each
+output pauses for the length of the stall. The XL2515 has only two receive
+buffers, so frames arriving on CAN2 during a stall are lost (counted as RX
+overflow) and CAN2 → CAN1 forwarding resumes after it. OTA uses sequential erase so each
 stall is short.
 
 ### Watchdogs and restarts
@@ -119,6 +136,7 @@ stall is short.
 | POST/DELETE | `/api/filters` | add or remove one `{id, ext}` |
 | PUT | `/api/bus/{1,2}` | `{bitrate, listen_only}` / `{bitrate, xtal_mhz}` |
 | PUT | `/api/forwarding` | `{enabled}` |
+| PUT | `/api/unlock` | `{enabled, bus, id, ext, delay_ms, rearm_ms}`, partial updates allowed |
 | POST | `/api/tx` | `{bus, id, ext, rtr, data}` test frame |
 | GET/PUT/DELETE | `/api/dbc/{1,2}` | raw DBC file |
 | POST | `/api/ota` | firmware .bin |
@@ -132,7 +150,7 @@ stall is short.
 
 ## 4. Web UI (tabs)
 1. **Monitor**: bus cards (state, RX/TX/s, load %, errors, drops) and a per-ID table with block checkboxes. Shows the DBC message name and decoded signals when a DBC is loaded.
-2. **Filters**: blocklist with add (hex, Std/Ext), remove, and search by DBC message name.
+2. **Filters**: blocklist with add (hex, Std/Ext), remove, and search by DBC message name. Timed unblock: enable switch, trigger bus/ID/type, delay, re-arm time, and live state (trigger present or not).
 3. **DBC**: upload, replace or delete the DBC for CAN1 and CAN2.
 4. **Send**: test-frame sender for either bus.
 5. **Settings**: bitrates, CAN1 listen-only, Wi-Fi, access point password, admin password, config export/import, OTA (with last restart cause and free RAM), reboot, factory reset. The forwarding switch is in the header on every tab.
@@ -157,7 +175,7 @@ esp32s3-can-gateway/
 ## 6. Test plan
 - **Host unit tests**: filter bitmap and extended-ID array, filter swap during concurrent lookup, ring buffer, XL2515 bit timing, config JSON round trip, DBC parser (Node).
 - **Bench with PCAN-USB** (`tools/can_test.py --interface pcan --channel PCAN_USBBUS1 [--rx-channel PCAN_USBBUS2]`):
-  1. Send a sweep of standard and extended IDs on CAN1 and check that every ID except `0x182`/`0x427` arrives on CAN2.
+  1. Send a sweep of standard and extended IDs on CAN1 and check that every ID except `0x182`/`0x427` arrives on CAN2 (`sweep`), and the same from CAN2 to CAN1 (`reverse`).
   2. Block or unblock an ID from the UI or CLI while traffic is running, and check it takes effect within one frame.
   3. 100% bus load burst at 250k and 500k: zero drops, frame order preserved.
   4. Pull CAN2 off the bus: the gateway goes bus-off, drops are counted, and it recovers on reconnect.

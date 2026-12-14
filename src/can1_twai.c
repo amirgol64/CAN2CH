@@ -48,7 +48,7 @@ esp_err_t can1_start(uint16_t kbps, bool listen_only)
      * 250 kbit/s and about 130 ms at 1 Mbit/s.
      */
     general.rx_queue_len = CAN1_RX_QUEUE_LEN;
-    general.tx_queue_len = 16;
+    general.tx_queue_len = 32; /* frames forwarded from CAN2, plus test frames */
     general.alerts_enabled = TWAI_ALERT_BUS_OFF | TWAI_ALERT_BUS_RECOVERED;
 #ifdef CONFIG_TWAI_ISR_IN_IRAM
     general.intr_flags = ESP_INTR_FLAG_IRAM;
@@ -146,6 +146,11 @@ void can1_reset_peak(void)
 
 esp_err_t can1_transmit(const can_frame_t *f)
 {
+    return can1_transmit_wait(f, pdMS_TO_TICKS(10));
+}
+
+esp_err_t can1_transmit_wait(const can_frame_t *f, TickType_t wait)
+{
     if (!s_lock) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -163,10 +168,26 @@ esp_err_t can1_transmit(const can_frame_t *f)
     } else if (s_listen_only) {
         err = ESP_ERR_NOT_SUPPORTED;
     } else {
-        err = twai_transmit(&m, pdMS_TO_TICKS(10));
+        err = twai_transmit(&m, wait);
     }
     xSemaphoreGive(s_lock);
     return err;
+}
+
+unsigned can1_clear_tx_queue(void)
+{
+    if (!s_lock) {
+        return 0;
+    }
+    unsigned n = 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    twai_status_info_t info;
+    if (s_installed && twai_get_status_info(&info) == ESP_OK) {
+        n = info.msgs_to_tx;
+        twai_clear_transmit_queue();
+    }
+    xSemaphoreGive(s_lock);
+    return n;
 }
 
 void can1_get_status(can1_status_t *st)

@@ -10,6 +10,7 @@ idf_component_register(
         "config_json.c"
         "web.c"
         "wifi.c"
+        "dns_server.c"
         "ota.c"
         "cli.c"
         "web_assets.c"
